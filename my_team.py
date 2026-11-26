@@ -6,7 +6,7 @@
 # John DeNero (denero@cs.berkeley.edu) and Dan Klein (klein@cs.berkeley.edu).
 # For more info, see http://inst.eecs.berkeley.edu/~cs188/sp09/pacman.html
 
-"""Adaptive capture-the-flag team: graph search, belief tracking and local minimax.
+"""Progress-first capture-the-flag team: graph search, belief tracking and engine-based tactical minimax.
 Python 3.8; no external dependencies or access to hidden configurations.
 """
 from collections import deque, Counter
@@ -27,7 +27,7 @@ def create_team(first_index, second_index, is_red,
                 num_training=0):
     classes = {'OffensiveReflexAgent': OffensiveReflexAgent,
                'DefensiveReflexAgent': DefensiveReflexAgent,
-               'StrategicAgent': StrategicAgent}
+               'StrategicAgent': TournamentAgent}
     shared = {'graph': None, 'intentions': {}}
     a, b = classes[first](first_index), classes[second](second_index)
     for agent in (a, b):
@@ -254,27 +254,6 @@ class StrategicAgent(CaptureAgent):
     def danger(self, p):
         return self.arrival.get(p, INF)
 
-    def step_risk(self, p, step=1):
-        if p in self.maze.home:
-            return 0.0
-        # A defender can travel at most one tile per move. Penalize near-term
-        # interceptions, not all future cells it could theoretically reach.
-        d = self.danger(p)
-        risk = 0.0
-        if d <= 1:
-            risk += 35.0
-        elif d <= 2:
-            risk += 10.0
-        elif d <= 4:
-            risk += (5-d)*1.5
-        risk += 1.8 * self.hidden_risk[p]
-        trap = self.maze.traps.get(p)
-        if trap:
-            exit_p, depth = trap
-            arrival = self.danger(exit_p)
-            if arrival <= depth + min(step, 4) + 1:
-                risk += min(18.0, 3.0 + 2.0*depth)
-        return risk
 
     def route_field(self, targets, defensive=False, scared=False):
         """Reverse UCS: minimum risk-adjusted cost from every tile to goals.
@@ -329,390 +308,329 @@ class StrategicAgent(CaptureAgent):
                     heappush(heap, (ng+h.get(q, INF), ng, n+1, q, first or a))
         return INF, None
 
+
+
+
+
+
+
+
+class TournamentAgent(StrategicAgent):
+    """Progress-first planner with an engine-validated tactical safety layer.
+
+    Static BFS distances are a relaxed heuristic. Reverse UCS supplies a
+    consistent cost-to-go for a selected objective. A finite two-ply
+    adversarial check uses actual game successors, not an abstract collision
+    model. All policy decisions use the current observation.
+    """
+    TURN_BUDGET = .55
+
+    def register_initial_state(self, game_state):
+        super().register_initial_state(game_state)
+        self.stall_goal = None
+        self.stall_ticks = 0
+        self.last_progress = None
+        self.avoid = {}
+        self.turn = 0
+
     def role(self, s, p, remaining, score):
-        m = self.maze
         own = s.get_agent_state(self.index)
+        mate = s.get_agent_state(self.partner)
         invaders = [i for i in self.opponents if s.get_agent_state(i).is_pacman]
-        # Always protect food if one defender can do it cheaply, but exploit
-        # an unguarded enemy half and double-attack when no one is invading.
-        if own.num_carrying and own.is_pacman:
-            if self.retreat or remaining <= m.hd(p)+5:
+        # Maintain a reliable defensive anchor rather than sending both
+        # players deep into enemy territory at the beginning of a match.
+        if self.preferred_defender:
+            if own.is_pacman and own.num_carrying:
                 return 'attack'
-        if invaders:
-            candidates = []
-            for i in self.team:
-                e = s.get_agent_state(i)
-                q = self.pos(s, i)
-                if q is None:
-                    continue
-                expected = []
-                for j in invaders:
-                    target = self.pos(s, j)
-                    if target is not None:
-                        expected.append(m.d(q, target))
-                    else:
-                        probs = self.beliefs.get(j, {})
-                        expected.append(sum(w*m.d(q, r) for r, w in probs.items()) if probs else 20)
-                cost = min(expected, default=20) + 2.0*e.num_carrying
-                cost += (3.0 + .3*m.hd(q)) if e.is_pacman else 0.0
-                cost += min(12, e.scared_timer)*.7
-                cost += 0.0 if i == self.team[-1] else 1.0
-                candidates.append((cost, i))
-            if candidates and self.index == min(candidates)[1] and not (own.is_pacman and own.num_carrying >= 3):
+            if invaders or score >= 0 or remaining < 35:
                 return 'defend'
-            if score > 0 and remaining < 35 and own.num_carrying == 0:
+            # When behind, only raid if no enemy is presently invading.
+            return 'attack'
+        if own.is_pacman or own.num_carrying:
+            return 'attack'
+        if invaders and (mate.is_pacman or mate.scared_timer > 3):
+            if any(self.pos(s, i) is not None and
+                   self.maze.d(p, self.pos(s, i)) <= 5 for i in invaders):
                 return 'defend'
-        # Endgame: protect a banked advantage rather than a speculative raid.
-        if score > 0 and own.num_carrying == 0:
-            if remaining <= 22 or (self.preferred_defender and remaining <= 65):
-                return 'defend'
+        if score > 0 and remaining <= 18:
+            return 'defend'
         return 'attack'
+
+    def step_risk(self, p, step=1):
+        # Only a small soft planning cost for unseen ghosts. Never turn a
+        # probable hidden threat into an impassable wall.
+        if p in self.maze.home:
+            return 0.0
+        d = self.danger(p)
+        cost = {0: 16., 1: 11., 2: 4., 3: 1.5, 4: .5}.get(d, 0.)
+        cost += .65*self.hidden_risk[p]
+        trap = self.maze.traps.get(p)
+        if trap:
+            exit_p, depth = trap
+            if self.danger(exit_p) <= depth+2:
+                cost += min(6., depth*1.25)
+        return cost
 
     def defensive_goal(self, s, p):
         m = self.maze
         own = s.get_agent_state(self.index)
-        invaders = [i for i in self.opponents if s.get_agent_state(i).is_pacman]
-        estimates = []
         self.invader_distance = {}
-        for i in invaders:
+        if p in m.away:
+            return min(m.gates or [self.start], key=lambda q: m.d(p,q))
+        inv = []
+        for i in self.opponents:
             e = s.get_agent_state(i)
+            if not e.is_pacman:
+                continue
             q = self.pos(s, i)
             if q is not None:
-                estimates.append((i, q, 1.0, e.num_carrying))
+                inv.append((q, e.num_carrying))
                 for r, d in m.distances(q).items():
-                    self.invader_distance[r] = min(d, self.invader_distance.get(r, INF))
-            else:
-                for q, w in sorted(self.beliefs.get(i, {}).items(), key=lambda v: -v[1])[:6]:
-                    estimates.append((i, q, w, e.num_carrying))
-        if p in m.away:
-            return min(m.gates, key=lambda g: m.d(p, g) + self.step_risk(g), default=self.start)
-        if estimates:
+                    self.invader_distance[r] = min(d,self.invader_distance.get(r,INF))
+        if inv:
+            q, carry = min(inv,key=lambda t:m.d(p,t[0])-.7*t[1])
             if own.scared_timer > 0:
-                # Stay close enough to resume pursuit but avoid contact.
-                if self.invader_distance:
-                    return min(m.home, key=lambda q: abs(self.invader_distance.get(q, INF)-4)*2
-                               + .45*m.d(p, q) + (12 if self.invader_distance.get(q, INF) < 3 else 0))
-            # Intercept a likely exit if we can arrive before the invader.
-            # Give extra weight to carriers and nearby exit routes.
-            def priority(item):
-                i, q, w, carry = item
-                return w*(2+min(carry, 8))/(2+m.d(p, q))
-            i, target, _, carry = max(estimates, key=priority)
-            gates = sorted(m.gates, key=lambda g: m.d(target, g))
-            viable = [g for g in gates[:3] if m.d(p, g) <= m.d(target, g)
-                      and m.d(target, g) <= (m.d(target, gates[0])+3)] if gates else []
-            if viable and (carry >= 2 or m.d(target, gates[0]) <= 5):
-                return min(viable, key=lambda g: m.d(target, g)+.6*m.d(p, g))
-            # Hidden intruders: choose a reachable high posterior-density tile.
-            return target
-        defended = self.last_food | self.last_caps
-        if not m.gates:
-            return self.start
-        mate = self.pos(s, self.partner)
-        # Patrol a high-coverage gate. If both defend, split the frontier.
-        def coverage(g):
-            v = sum(1.0/(2+m.d(g, q)) for q in defended)
-            if mate in m.home and self.shared['intentions'].get(self.partner, (None,))[0] == 'defend':
-                v += .12*min(10, m.d(g, mate))
-            return v - .025*m.d(p, g)
-        return max(m.gates, key=coverage)
+                return min(m.home,key=lambda r: abs(m.d(r,q)-4)*2+.65*m.d(p,r)
+                           + 8*max(0,3-m.d(r,q)))
+            # Only camp an interception when a loaded invader is actually
+            # within a few moves of its exit; otherwise pursue.
+            gates=sorted(m.gates,key=lambda g:m.d(q,g))
+            if gates and carry >= 2 and m.d(q,gates[0]) <= 4:
+                g=gates[0]
+                if m.d(p,g) < m.d(q,g):
+                    return g
+            return q
+        hidden = [(q,w) for i in self.opponents if s.get_agent_state(i).is_pacman
+                  for q,w in self.beliefs.get(i,{}).items() if q in m.home]
+        if hidden:
+            candidates = sorted(hidden,key=lambda t:-t[1])[:16]
+            return max(candidates,key=lambda t:t[1]/(2+m.d(p,t[0])))[0]
+        # Patrol near the frontier, focusing on routes into defended food.
+        defended=self.last_food | self.last_caps
+        gates=m.gates or [self.start]
+        def patrol_value(g):
+            return sum(1/(3+m.d(g,q)) for q in defended)-.04*m.d(p,g)
+        ordered=sorted(gates,key=patrol_value,reverse=True)
+        if p == ordered[0] and len(ordered)>1 and self.turn%12 < 5:
+            return ordered[1]
+        return ordered[0]
 
-    def offensive_goal(self, s, p, remaining, score):
-        m = self.maze
-        own = s.get_agent_state(self.index)
-        carry = own.num_carrying
-        food = set(self.get_food(s).as_list())
-        self.capsules = set(self.get_capsules(s))
-        partner = self.pos(s, self.partner)
+    def offensive_goal(self,s,p,remaining,score):
+        m=self.maze
+        own=s.get_agent_state(self.index)
+        carry=own.num_carrying
+        food=set(self.get_food(s).as_list())
+        self.capsules=set(self.get_capsules(s))
+        home_d=m.hd(p)
+        frightened=min((s.get_agent_state(i).scared_timer for i in self.opponents),default=0)
         if not own.is_pacman or not carry:
-            self.retreat = False
-        closest = self.danger(p)
-        home_d = m.hd(p)
-        # Deposit at a dynamic threshold; exploit frightened opponents for
-        # larger raids and retreat sooner when a banked lead is enough.
-        frightened = min((s.get_agent_state(i).scared_timer for i in self.opponents), default=0)
-        threshold = 7 if frightened > home_d+9 else 4
-        if home_d <= 3:
-            threshold = min(threshold, 3)
-        if score < -3 and remaining < 85:
-            threshold = max(threshold, min(9, -score+1))
-        if score > 0 and remaining < 85:
-            threshold = 2
-        if carry and (carry >= threshold or closest <= 4 or remaining <= home_d+5
-                      or len(food) <= 2 or (score <= 0 < score+carry and remaining < 45)):
-            self.retreat = True
-        if self.retreat or (own.is_pacman and not food):
-            gates = m.gates or [self.start]
-            # Try every crossing using UCS, rather than heading for the
-            # geometrically closest exit even if it is guarded.
-            field = self.route_field(gates)
-            return gates, field, True
-        if not food and not self.capsules:
-            return m.gates or [self.start], self.route_field(m.gates), True
-        # Candidate generation: nearest, dense clusters, and each teammate's
-        # natural region. Exact BFS distance is a relaxed lower bound.
-        near = sorted(food, key=lambda q: m.d(p, q))[:12]
-        alternatives = sorted(food, key=lambda q: m.d(p, q)+.35*m.hd(q)
-                              - .30*min(15, m.d(partner, q)))[:6] if partner else []
-        candidates = list(dict.fromkeys(near+alternatives+sorted(self.capsules)))
-        best, best_goal, best_action = -INF, None, None
-        intent = self.shared['intentions'].get(self.partner)
-        other_goal = intent[1] if intent and intent[0] == 'attack' else None
+            self.retreat=False
+        threshold=5 if frightened>home_d+10 else 3
+        if score < -5 and remaining < 70:
+            threshold=5
+        if carry and (carry>=threshold or self.danger(p)<=3 or
+                      remaining<=home_d+6 or len(food)<=2 or
+                      (score<=0<score+carry and remaining<45)):
+            self.retreat=True
+        if self.retreat or not food:
+            goals=m.gates or [self.start]
+            return goals,self.route_field(goals),True
+
+        near=sorted(food,key=lambda q:m.d(p,q))[:10]
+        candidates=list(dict.fromkeys(near+sorted(self.capsules)))
+        mate=self.pos(s,self.partner)
+        intent=self.shared['intentions'].get(self.partner)
+        other=intent[1] if intent and intent[0]=='attack' else None
+        best=-float('inf')
+        goal=near[0]
         for q in candidates:
-            if perf_counter() >= self.deadline-.07:
+            if perf_counter()>=self.deadline-.07:
                 break
-            d = m.d(p, q)
-            if d >= INF:
+            cost,first=self.astar(p,q)
+            if cost>=INF:
                 continue
-            is_capsule = q in self.capsules
-            cost, first = self.astar(p, q)
-            if cost >= INF:
-                continue
-            # Reward food clusters reachable immediately after this target.
-            density = sum(1.0/(1+m.d(q, r)) for r in food if r != q and m.d(q, r) <= 5)
-            value = 7.0 + min(4.0, density*1.4) - .15*m.hd(q)
-            if is_capsule:
-                # Capsules are valuable when a defender threatens the raid;
-                # save them when the opposing team is already scared.
-                value = 9 + (8 if closest <= 7 or self.danger(q) <= 5 else 0)
-                if frightened > 10:
-                    value -= 8
-            if q in m.traps and not is_capsule:
-                exit_p, depth = m.traps[q]
-                value -= .6*depth
-                if self.danger(exit_p) <= d+depth+1:
-                    value -= 8
-            if other_goal is not None:
-                value -= 3.5 if q == other_goal else 1.6/(1+m.d(q, other_goal))
-            if partner is not None and not is_capsule:
-                if m.d(partner, q)+2 < d and partner in m.away:
-                    value -= 2.2
-            value -= .12*max(0, d+m.hd(q)-remaining+3)
-            utility = value/(3.0+cost) - .10*self.step_risk(q)
-            stalled = len(self.history) >= 8 and len(set(self.history)) <= 4
-            if stalled:
-                utility -= .16*self.history.count(q)
-                if q == self.goal and p in m.home:
-                    utility -= .35
-            elif self.goal == q and self.mode == 'attack':
-                utility += .10
-            if utility > best:
-                best, best_goal, best_action = utility, q, first
-        if best_goal is None:
-            best_goal = min(food or self.capsules, key=lambda q: m.d(p, q))
-        field = self.route_field([best_goal])
-        # The capsule exception is represented in A*; preserve its first move
-        # as a modest preference, not a command that bypasses safety checks.
-        self.planned_first = best_action
-        return [best_goal], field, False
+            d=m.d(p,q)
+            cap=q in self.capsules
+            density=sum(1/(1+m.d(q,r)) for r in food if r!=q and m.d(q,r)<=4)
+            reward=8+min(4,density)-.10*m.hd(q)
+            if cap:
+                reward=12 if frightened<5 else 4
+                if self.danger(p)<=5 and frightened<5:
+                    reward+=7
+            if other==q:
+                reward-=3
+            if mate in m.away and not cap and m.d(mate,q)+2<d:
+                reward-=1.5
+            # Temporarily blacklist goals that caused a real oscillation.
+            value=reward/(3+cost)-.035*self.step_risk(q)
+            if self.avoid.get(q,0)>self.turn:
+                value-=2.5
+            if q==self.goal and self.mode=='attack':
+                value+=.08
+            if value>best:
+                best,goal=value,q
+        return [goal],self.route_field([goal]),False
 
-    def local_minimax(self, p, enemy, goal_field, attack, carry, depth, enemy_turn=True):
-        """Depth-limited adversarial search with alpha-beta pruning.
+    def engine_reply(self,s,nxt,own_before,action):
+        """Worst immediate visible opponent reply in the official engine.
 
-        This is a local two-agent abstraction of the four-player game. Neither
-        player can pass through walls. A collision captures the invading agent.
-        The full game engine is used separately for each real root successor.
+        Evaluate only opponents close enough to affect the move. Hidden
+        configurations are never manufactured. Ignore an opponent that has
+        already been captured by our move. This is depth-two local minimax,
+        not full four-player minimax.
         """
-        m = self.maze
-        deadline = self.deadline-.012
-        start_dist = goal_field.get(p, 30.0)
-        nodes = 0
-
-        def search(a, b, left, minimizing, alpha, beta):
-            nonlocal nodes
-            nodes += 1
-            if a == b:
-                return (-95-left*2-carry*4) if a in m.away else (75+left*2)
-            if left == 0 or nodes >= 1700 or perf_counter() >= deadline:
-                dd = m.d(a, b)
-                progress = max(-6, min(6, start_dist-goal_field.get(a, start_dist+6)))
-                if attack:
-                    if a in m.away and b in m.away:
-                        return 1.2*min(6, dd) + .6*progress - 3.0
-                    return 2.0 + .8*progress
-                if b in m.away:
-                    return -7.0 + .6*progress
-                return 6.0 - min(10, dd) + .5*progress
-            if minimizing:
-                options = [b] + [q for _, q in m.adj[b]]
-                # Likely threats first improve alpha-beta cutoffs.
-                options.sort(key=lambda q: m.d(q, a), reverse=not attack)
-                value = INF
-                for q in options:
-                    value = min(value, search(a, q, left-1, False, alpha, beta))
-                    beta = min(beta, value)
-                    if alpha >= beta:
-                        break
-                return value
-            options = [a] + [q for _, q in m.adj[a]]
-            options.sort(key=lambda q: goal_field.get(q, INF))
-            value = -INF
-            for q in options:
-                if not attack and a in m.home and q in m.away:
-                    continue
-                value = max(value, search(q, b, left-1, True, alpha, beta))
-                alpha = max(alpha, value)
-                if alpha >= beta:
+        m=self.maze
+        a=nxt.get_agent_state(self.index)
+        p=self.pos(nxt,self.index)
+        if p is None:
+            return -500.
+        worst=0.
+        for i in self.opponents:
+            if perf_counter()>=self.deadline-.025:
+                break
+            e=nxt.get_agent_state(i)
+            q=self.pos(nxt,i)
+            if q is None or m.d(p,q)>2:
+                continue
+            if not ((a.is_pacman and not e.is_pacman and e.scared_timer<=1)
+                    or (not a.is_pacman and a.scared_timer>0 and e.is_pacman)):
+                continue
+            for reply in nxt.get_legal_actions(i):
+                if perf_counter()>=self.deadline-.025:
                     break
-            return value
-        return search(p, enemy, depth, enemy_turn, -INF, INF)
+                child=nxt.generate_successor(i,reply)
+                b=child.get_agent_state(self.index)
+                r=self.pos(child,self.index)
+                if r is None:
+                    continue
+                death=(b.num_carrying<a.num_carrying and
+                       b.num_returned==a.num_returned)
+                if r!=p and r==m.snap(self.start):
+                    death=True
+                if a.is_pacman and not b.is_pacman and b.num_returned==a.num_returned:
+                    death=True
+                if death:
+                    worst=min(worst,-125.-22*a.num_carrying)
+                    break
+        return worst
 
-    def choose_action(self, game_state):
-        self.deadline = perf_counter()+self.TURN_BUDGET
-        s = game_state
-        legal = list(s.get_legal_actions(self.index))
+    def choose_action(self, s):
+        self.deadline=perf_counter()+self.TURN_BUDGET
+        self.turn+=1
+        legal=list(s.get_legal_actions(self.index))
         if not legal:
             return Directions.STOP
-        if len(legal) == 1:
+        if len(legal)==1:
             return legal[0]
-        own = s.get_agent_state(self.index)
-        raw = own.get_position()
+        own=s.get_agent_state(self.index)
+        raw=own.get_position()
         if raw is None:
             return legal[0]
-        # A frightened ghost may be between tiles. Let the game engine finish
-        # that movement instead of planning from the wrong grid coordinate.
-        if any(abs(v-round(v)) > .001 for v in raw):
-            direction = own.configuration.direction
-            return direction if direction in legal else legal[0]
-        p = self.maze.snap(raw)
+        if any(abs(v-round(v))>.001 for v in raw):
+            a=own.configuration.direction
+            return a if a in legal else legal[0]
+        m=self.maze
+        p=m.snap(raw)
         if p is None:
             return legal[0]
-        m = self.maze
         self.history.append(p)
-        self.planned_first = None
-        self.capsules = set(self.get_capsules(s))
+        self.capsules=set(self.get_capsules(s))
         self.observe(s)
         self.threat_maps(s)
-        remaining = max(0, (s.data.timeleft+3)//s.get_num_agents())
-        score = self.score(s)
-        mode = self.role(s, p, remaining, score)
-        if mode == 'defend':
-            goal = self.defensive_goal(s, p)
-            targets = [goal]
-            field = self.route_field(targets, defensive=p in m.home,
-                                     scared=own.scared_timer > 0)
-            returning = p in m.away
+        remaining=max(0,s.data.timeleft//s.get_num_agents())
+        score=self.score(s)
+        mode=self.role(s,p,remaining,score)
+        # If we are oscillating without gaining points or food, switch
+        # objective instead of repeatedly solving the same blocked route.
+        progress=(own.num_carrying,own.num_returned,len(self.get_food(s).as_list()))
+        if progress!=self.last_progress:
+            self.stall_ticks=0
+        elif len(self.history)>=8 and len(set(self.history))<=3:
+            self.stall_ticks+=1
         else:
-            targets, field, returning = self.offensive_goal(s, p, remaining, score)
-            goal = min(targets, key=lambda q: m.d(p, q)) if targets else p
-        self.goal, self.mode = goal, mode
-        self.shared['intentions'][self.index] = (mode, goal)
+            self.stall_ticks=max(0,self.stall_ticks-1)
+        self.last_progress=progress
+        if self.stall_ticks>=4 and self.goal is not None and mode=='attack' and not self.retreat:
+            self.avoid[self.goal]=self.turn+18
+            self.stall_ticks=0
+        if mode=='defend':
+            goal=self.defensive_goal(s,p)
+            targets=[goal]
+            field=self.route_field(targets,defensive=p in m.home,scared=False)
+            returning=p in m.away
+        else:
+            targets,field,returning=self.offensive_goal(s,p,remaining,score)
+            goal=min(targets,key=lambda q:field.get(q,INF)+m.d(p,q))
+        self.goal,self.mode=goal,mode
+        self.shared['intentions'][self.index]=(mode,goal)
 
-        # Evaluate actual engine successors first; no simulated root move can
-        # invent food, a capture or a deposit not supported by the engine.
-        enemies = [(i, self.pos(s, i)) for i in self.opponents]
-        values = []
+        ranked=[]
         for action in legal:
-            if values and perf_counter() >= self.deadline-.015:
-                break
-            nxt = s.generate_successor(self.index, action)
-            state = nxt.get_agent_state(self.index)
-            q = self.maze.snap(state.get_position())
+            nxt=s.generate_successor(self.index,action)
+            state=nxt.get_agent_state(self.index)
+            q=self.pos(nxt,self.index)
             if q is None:
                 continue
-            delta = state.num_returned-own.num_returned
-            collected = state.num_carrying + delta-own.num_carrying
-            took_capsule = len(self.get_capsules(nxt)) < len(self.capsules)
-            # A respawn may occasionally be one square away, so also check
-            # whether the old load disappeared without being deposited.
-            dx, dy = next(((dx, dy) for a, dx, dy in MOVES if a == action), (0, 0))
-            speed = .5 if own.scared_timer > 0 and not own.is_pacman else 1.0
-            expected = (raw[0]+dx*speed, raw[1]+dy*speed)
-            dead = (collected < 0 or manhattan(raw, state.get_position()) > 1.01 or
-                    (q == m.snap(self.start) and manhattan(expected, state.get_position()) > .51))
-            captures = 0
-            for i, epos in enemies:
-                if epos is None:
-                    continue
-                old_e = s.get_agent_state(i)
-                new_e = nxt.get_agent_state(i)
-                if old_e.is_pacman and not new_e.is_pacman:
-                    captures += 1 + .4*old_e.num_carrying
+            delta=state.num_returned-own.num_returned
+            eaten=state.num_carrying+delta-own.num_carrying
+            capsule=len(self.get_capsules(nxt))<len(self.capsules)
+            dx,dy=next(((dx,dy) for a,dx,dy in MOVES if a==action),(0,0))
+            speed=.5 if own.scared_timer>0 and not own.is_pacman else 1.
+            expect=(raw[0]+dx*speed,raw[1]+dy*speed)
+            dead=(eaten<0 or (q==m.snap(self.start) and
+                             manhattan(expect,state.get_position())>.51) or
+                  (own.is_pacman and not state.is_pacman and delta==0 and
+                   q==m.snap(self.start) and expect!=state.get_position()))
+            # No clipping of cost-to-go: that erased progress on long or
+            # risky paths in the previous policy. Do not double-charge risk.
+            value=-field.get(q,min((m.d(q,t) for t in targets),default=0)+2)
+            value+=26*delta+3.0*max(0,eaten)+12*capsule
             if dead:
-                value = -500 - 50*own.num_carrying
-            else:
-                base = field.get(q, 2.0*m.d(q, goal)+self.step_risk(q))
-                value = -min(200.0, base)
-                value += 20*delta + 2.4*max(0, collected) + 11*took_capsule
-                value += 28*captures
-                if mode == 'defend' and p in m.home and state.is_pacman:
-                    value -= 200
-                if state.is_pacman and not took_capsule:
-                    d = self.danger(q)
-                    if d <= 1:
-                        value -= 65+10*state.num_carrying
-                    elif d <= 2:
-                        value -= 10+2*state.num_carrying
-                    value -= .6*self.step_risk(q)
-                if mode == 'defend' and own.scared_timer > 0:
-                    value -= 9*max(0, 3-self.invader_distance.get(q, INF))
-                if action == self.planned_first:
-                    value += .65
-                if mode == 'attack':
-                    # The oscillation penalty is weak enough not to override a
-                    # real retreat, and is removed when an immediate threat exists.
-                    if not returning and self.danger(q) > 3:
-                        value -= .25*self.history.count(q)
-                    if action == Directions.STOP:
-                        value -= 1.6
-                elif action == Directions.STOP and q != goal:
-                    value -= .8
-                if action == Directions.REVERSE.get(own.configuration.direction):
-                    value -= .09
-            values.append([value, action, q, dead, took_capsule, captures, delta])
-
-        if not values:
+                value-=600+45*own.num_carrying
+            if mode=='defend' and p in m.home and state.is_pacman:
+                value-=400
+            for i in self.opponents:
+                before=s.get_agent_state(i)
+                after=nxt.get_agent_state(i)
+                if self.pos(s,i) is not None and before.is_pacman and not after.is_pacman:
+                    value+=35+5*before.num_carrying
+            if mode=='defend' and own.scared_timer>0:
+                value-=8*max(0,3-self.invader_distance.get(q,INF))
+            if mode=='attack' and not returning:
+                value-=.12*self.history.count(q)
+            if action==Directions.REVERSE.get(own.configuration.direction):
+                value-=.06
+            # No offensive STOP when a survivable moving alternative exists.
+            if action==Directions.STOP:
+                value-=2.5 if mode=='attack' else .35
+            reply_risk=0.
+            if not dead and not capsule:
+                reply_risk=self.engine_reply(s,nxt,own,action)
+                value+=reply_risk
+            ranked.append((value,action,dead,reply_risk))
+        if not ranked:
             return legal[0]
-        values.sort(key=lambda v: v[0], reverse=True)
-        # Local adversarial search only when it can change the decision. Work
-        # is bounded per action and by the deadline, with a legal fallback.
-        tactical = []
-        if own.scared_timer <= 0:
-            for i, epos in enemies:
-                if epos is None:
-                    continue
-                e = s.get_agent_state(i)
-                if e.scared_timer <= 0 and m.d(p, epos) <= 6:
-                    if (mode == 'attack' and not e.is_pacman) or (mode == 'defend' and e.is_pacman):
-                        tactical.append((m.d(p, epos), epos))
-        if tactical and perf_counter() < self.deadline-.06:
-            tactical.sort()
-            # Compare every legal root at identical depth. If a pass runs out
-            # of time, keep the previous complete pass (iterative deepening).
-            baseline = [v[0] for v in values]
-            final = baseline[:]
-            for depth in (3, 5, 7):
-                if perf_counter() >= self.deadline-.035:
-                    break
-                estimates = []
-                for v in values:
-                    base, action, q, dead, cap, captured, deposited = v
-                    if perf_counter() >= self.deadline-.02:
-                        break
-                    if dead or cap or captured or deposited:
-                        estimates.append(base)
-                        continue
-                    outcomes = [self.local_minimax(q, ep, field, mode == 'attack',
-                                                   own.num_carrying, depth)
-                                for _, ep in tactical[:2]]
-                    worst = min(outcomes)
-                    # Death dominates strategic preference; a mere tactical
-                    # advantage is deliberately lower than a banked point.
-                    bonus = worst*1.5 if abs(worst) >= 70 else worst*.65
-                    estimates.append(base + bonus)
-                if len(estimates) == len(values) and perf_counter() < self.deadline-.012:
-                    final = estimates
-                else:
-                    break
-            return values[max(range(len(values)), key=lambda k: final[k])][1]
-        return values[0][1]
+        if mode=='attack':
+            moving=[v for v in ranked if v[1]!=Directions.STOP and not v[2]]
+            # A stationary action is justified only when all available
+            # moving actions are immediately fatal under the model.
+            safe=[v for v in moving if v[3]==0.]
+            if safe:
+                ranked=safe
+            elif moving:
+                stop=[v for v in ranked if v[1]==Directions.STOP]
+                if self.stall_ticks>=3 or not stop or any(v[3]<0 for v in stop):
+                    ranked=moving
+        if mode=='defend' and p!=goal:
+            moving=[v for v in ranked if v[1]!=Directions.STOP and not v[2] and v[3]==0.]
+            if moving and not own.scared_timer:
+                ranked=moving
+        return max(ranked,key=lambda v:v[0])[1]
 
 
-# Preserve the names accepted by the original tournament entry point. Both
-# agents use the same planning system, but have different defensive biases.
-class OffensiveReflexAgent(StrategicAgent):
-    preferred_defender = False
+class OffensiveReflexAgent(TournamentAgent):
+    preferred_defender=False
 
 
-class DefensiveReflexAgent(StrategicAgent):
-    preferred_defender = True
+class DefensiveReflexAgent(TournamentAgent):
+    preferred_defender=True
